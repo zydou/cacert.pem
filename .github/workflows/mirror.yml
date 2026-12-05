@@ -20,32 +20,39 @@ jobs:
     outputs:
       action: ${{ steps.trigger-check.outputs.action }}
       sha256sum: ${{ steps.meta.outputs.sha256sum }}
+      tag: ${{ steps.meta.outputs.tag }}
     steps:
       - uses: actions/checkout@main
       - name: set meta info
         id: meta
         run: |
           curl -sSLfO https://curl.se/ca/cacert.pem
-          echo "sha256sum=$(shasum -a 256 cacert.pem | cut -d' ' -f 1)" >> $GITHUB_OUTPUT
+          echo "sha256sum=$(shasum -a 256 cacert.pem | cut -d' ' -f 1)" >> "$GITHUB_OUTPUT"
+          asof=$(sed -n 's/^## Certificate data from Mozilla as of: //p' cacert.pem)
+          echo "tag=$(date -u -d "$asof" +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
 
       - name: check if we need to trigger a build
         id: trigger-check
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           sha256sum: ${{ steps.meta.outputs.sha256sum }}
+          tag: ${{ steps.meta.outputs.tag }}
         run: |
-          if ! gh api /repos/${{github.repository}}/branches/release > /dev/null 2>&1; then
-          echo "branch release not found. trigger a build"
-          echo "action=trigger" >> "$GITHUB_OUTPUT"
+          if ! gh api "/repos/${{github.repository}}/contents/metadata.json?ref=release" > /dev/null 2>&1; then
+            echo "release branch not found. trigger a build"
+            echo "action=trigger" >> "$GITHUB_OUTPUT"
           else
-          last_sha=$(curl -sSLf https://raw.githubusercontent.com/${{github.repository}}/release/metadata.json | jq -r '.sha256sum')
-          if [ "$last_sha" != "$sha256sum" ]; then
-          echo "sha256sum changed. trigger a build"
-          echo "action=trigger" >> "$GITHUB_OUTPUT"
-          else
-          echo "sha256sum not changed. skip"
-          echo "action=skip" >> "$GITHUB_OUTPUT"
-          fi
+            last_sha=$(gh api "/repos/${{github.repository}}/contents/metadata.json?ref=release" --jq '.content' | base64 -d | jq -r '.sha256sum')
+            if [ "$last_sha" != "$sha256sum" ]; then
+              echo "sha256sum changed. trigger a build"
+              echo "action=trigger" >> "$GITHUB_OUTPUT"
+            elif ! gh release view "$tag" --repo "${{github.repository}}" > /dev/null 2>&1; then
+              echo "release $tag not found. trigger a build"
+              echo "action=trigger" >> "$GITHUB_OUTPUT"
+            else
+              echo "sha256sum not changed and release exists. skip"
+              echo "action=skip" >> "$GITHUB_OUTPUT"
+            fi
           fi
 
   mirror:
@@ -66,12 +73,12 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |-
-          # create release if not exist
-          gh release create "stable" --notes "cacert.pem<br>sha256sum: ${{ needs.filter.outputs.sha256sum }}" --title "cacert.pem" --repo "${{github.repository}}" || true
-          gh release edit "stable" --notes "filename: cacert.pem<br>sha256sum: ${{ needs.filter.outputs.sha256sum }}" --title "cacert.pem" --repo "${{github.repository}}" || true
-          # delete the asset if exists
-          gh release upload "stable" "./cacert.pem" --repo "${{github.repository}}" --clobber
-          gh release upload "stable" "./cacert.pem.sha256" --repo "${{github.repository}}" --clobber
+          tag="${{ needs.filter.outputs.tag }}"
+          # recreate the dated release
+          gh release delete "$tag" --yes --cleanup-tag --repo "${{github.repository}}" || true
+          gh release create "$tag" --notes "filename: cacert.pem<br>sha256sum: ${{ needs.filter.outputs.sha256sum }}" --title "$tag" --repo "${{github.repository}}"
+          gh release upload "$tag" "./cacert.pem" --repo "${{github.repository}}" --clobber
+          gh release upload "$tag" "./cacert.pem.sha256" --repo "${{github.repository}}" --clobber
 
   metadata:
     runs-on: ubuntu-latest
@@ -84,7 +91,7 @@ jobs:
 
       - name: set date
         run: |
-          echo "date=$(date +'%Y-%m-%d %H:%M:%S')" >> $GITHUB_ENV
+          echo "date=$(date +'%Y-%m-%d %H:%M:%S')" >> "$GITHUB_ENV"
 
       - name: generate metadata
         env:
@@ -126,6 +133,6 @@ jobs:
           *) false ;;
           esac
           workflow="${GITHUB_WORKFLOW_REF%%@*}"
-          workflow="${workflow#${GITHUB_REPOSITORY}/.github/workflows/}"
+          workflow="${workflow#"${GITHUB_REPOSITORY}"/.github/workflows/}"
           echo "Re-enable $workflow"
           gh api -X PUT "repos/${GITHUB_REPOSITORY}/actions/workflows/${workflow}/enable"
